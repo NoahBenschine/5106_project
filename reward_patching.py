@@ -14,6 +14,10 @@ class CounterfactualRewardPatch(BaseModel):
     reasoning: str
 
 
+
+
+
+
 class CounterfactualFeedback(BaseModel):
     patches: list[CounterfactualRewardPatch]
 
@@ -34,12 +38,12 @@ def apply_reward_patches(base_rewards, step_indices, patches):
     if any(len(row) != num_agents for row in rewards):
         raise ValueError("Reward rows must have equal lengths")
 
+
     step_to_row = {
         step: row for row, step in enumerate(step_indices)
     }
     seen = set()
     audit = []
-
     for raw_patch in patches:
         try:
             data = (
@@ -91,3 +95,14 @@ def apply_reward_patches(base_rewards, step_indices, patches):
         })
 
     return rewards, audit
+
+
+def parse_feedback(raw_text: str) -> CounterfactualFeedback:
+    raw_text = raw_text.strip()
+    try:
+        return CounterfactualFeedback.model_validate_json(raw_text)
+    except ValidationError:
+        # Recover if num_predict cut off only the final outer '}'
+        if raw_text.endswith("]"):
+            return CounterfactualFeedback.model_validate_json(raw_text + "\n}")
+        raise  # Re-raise so your caller's except ValidationError logs it

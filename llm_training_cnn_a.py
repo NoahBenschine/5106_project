@@ -16,7 +16,7 @@ from reward_patching import (
     CounterfactualFeedback,
     apply_reward_patches,
 )
-from prompt_builder import (
+from prompt_builder_compact import (
     build_environment_context,
     build_counterfactual_prompt,
 )
@@ -117,7 +117,7 @@ def query_gemini_counterfactuals(
         trajectory_window,
         environment_context,
     )
-    print(prompt)
+    # print(prompt)
     start_time = time.time()
     try:
 
@@ -145,8 +145,8 @@ def query_gemini_counterfactuals(
         prompt_tokens = response.get('prompt_eval_count', 0)
         eval_tokens = response.get('eval_count', 0)
 
-        print(f"Input Processing: {prompt_eval_time:.2f}s ({prompt_tokens} tokens)")
-        print(f"Output Generation: {eval_time:.2f}s ({eval_tokens} tokens @ {eval_tokens/eval_time:.1f} t/s)")
+        # print(f"Input Processing: {prompt_eval_time:.2f}s ({prompt_tokens} tokens)")
+        # print(f"Output Generation: {eval_time:.2f}s ({eval_tokens} tokens @ {eval_tokens/eval_time:.1f} t/s)")
         token_info = {
             "prompt_tokens": prompt_tokens,
             "candidates_tokens": eval_tokens,
@@ -159,25 +159,6 @@ def query_gemini_counterfactuals(
         else:
             raw_json = response['message']['content']
         # Log LLM I/O detail
-        write_log(model_io_log_path, {
-            "timestamp": time.time(),
-            "episode": episode,
-            "global_step": global_step,
-            "status": "response_received",
-            "latency_sec": latency,
-            "prompt": prompt,
-            "raw_response": raw_json,
-            "tokens": token_info
-        })
-
-        if not raw_json:
-            write_log(model_io_log_path, {
-                "timestamp": time.time(),
-                "episode": episode,
-                "global_step": global_step,
-                "status": "empty_response",
-            })
-            return []
 
         try:
             feedback = CounterfactualFeedback.model_validate_json(raw_json)
@@ -197,20 +178,11 @@ def query_gemini_counterfactuals(
             "global_step": global_step,
             "status": "validated",
             "patch_count": len(feedback.patches),
+            "tokens": token_info,
+            "latency_sec": latency,
         })
         return feedback.patches
 
-    except APIError as e:
-        print(f"[Gemini API Rate Limit / Error] {e}")
-        write_log(model_io_log_path, {
-            "timestamp": time.time(),
-            "episode": episode,
-            "global_step": global_step,
-            "status": "rate_limited_or_api_error",
-            "error_message": str(e),
-            "prompt": prompt
-        })
-        return []
     except Exception as e:
         print(f"[Gemini API Exception] {e}")
         write_log(model_io_log_path, {
@@ -241,7 +213,6 @@ def extract_rich_step_info(
     joint_action,
     step_count,
     reward,
-    state_before=None,
     info=None,
 ):
     state = env.state
@@ -293,53 +264,8 @@ def extract_rich_step_info(
         "shaping": shaping
     }
 
-# def extract_rich_step_info(env, joint_action, step_count, sparse_reward, state_before=None, info=None):
-#     # 1. Fallback to current env state if state_before wasn't passed
-#     state = state_before if state_before is not None else env.state
-    
-#     # 2. Extract slim agent state from state.players and joint_action
-#     slim_agents = {}
-#     for idx, player in enumerate(state.players):
-#         # Action taken by this specific agent in the joint tuple
-#         act = joint_action[idx] if joint_action and len(joint_action) > idx else None
-        
-#         slim_agents[f"a{idx}"] = {
-#             "pos": list(player.position),
-#             "dir": list(player.orientation),
-#             "act": str(act)
-#         }
-
-#     # 3. Extract active pots from state.objects
-#     active_pots = {}
-#     for pos, obj in state.objects.items():
-#         if obj.name == "soup":
-#             # Only record pots that have ingredients or are actively cooking
-#             num_items = len(obj.ingredients)
-#             is_cooking = getattr(obj, "is_cooking", False) or getattr(obj, "is_ready", False)
-            
-#             if num_items > 0 or is_cooking:
-#                 active_pots[f"pot_{pos[0]}_{pos[1]}"] = {
-#                     "pos": list(pos),
-#                     "items": num_items,
-#                     "timer": getattr(obj, "cook_time", 0)
-#                 }
-
-#     # 4. Extract environment shaping rewards safely from info
-#     shaping = [0.0, 0.0]
-#     if info and "shaped_r_by_agent" in info:
-#         shaping = [float(r) for r in info["shaped_r_by_agent"]]
-
-#     return {
-#         "step": step_count,
-#         "agents": slim_agents,
-#         "pots": active_pots,
-#         "sparse": float(sparse_reward),
-#         "shaping": shaping,
-#     }
 
 # Environment / Execution Config
-DEBUG_MODE = False
-MIN_GEMINI_INTERVAL = 6.0
 SAVE_INTERVAL = 25
 
 # ----------------------------------------------------
@@ -349,10 +275,11 @@ def train_overcooked_marl(
     layout_name="cramped_room",
     total_episodes=200,
     k_steps=400,
+    max_steps_per_episode=400,
     num_agents=2,
     dry_run=True,
     verbose_trajectory=True,
-    max_episode_seconds=45.0,
+    max_episode_seconds=120.0,
     log_dir="logs",
     checkpoint_dir="checkpoints/cnn",
     horizon=400,
@@ -370,7 +297,6 @@ def train_overcooked_marl(
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     gemini_client = genai.Client() if not dry_run else None
 
-    MAX_STEPS_PER_EPISODE = 20 if DEBUG_MODE else horizon
     mdp = OvercookedGridworld.from_layout_name(layout_name)
     environment_context = build_environment_context(mdp, layout_name)
     env = OvercookedEnv.from_mdp(mdp, horizon=horizon)
@@ -409,12 +335,18 @@ def train_overcooked_marl(
         start_episode = checkpoint.get('episode', 0)
         print(f"--> Resumed training from Episode {start_episode} with Best Reward: {best_reward:.2f}")
 
-    max_steps_per_episode = MAX_STEPS_PER_EPISODE
     last_gemini_call_time = 0
     global_step = 0
+    # Initialize at the start of each episode (around line 313)
+   
 
     for episode in range(start_episode, total_episodes):
         env.reset()
+        ep_actor_losses = []
+        ep_critic_losses = []
+        ep_total_losses = []
+        ep_entropies = []
+        ep_shaping_reward = 0.0
         episode_env_reward = 0.0
         episode_total_reward = 0.0
         step_count = 0
@@ -456,12 +388,12 @@ def train_overcooked_marl(
                 actions, _, _, _ = model.get_action_and_value(obs_tensor)
 
             joint_action = tuple(Action.INDEX_TO_ACTION[a.item()] for a in actions)
-            state_before = snapshot_state(env.state)
             next_state, sparse_reward, done, info = env.step(joint_action)
             episode_env_reward += sparse_reward
 
             shaped_rewards = info.get("shaped_r_by_agent", [0.0] * num_agents)
             step_base_rewards = [sparse_reward + shaped_rewards[i] for i in range(num_agents)]
+            ep_shaping_reward += sum(shaped_rewards)
 
             obs_buffer.append(obs_tensor)
             actions_buffer.append(actions)
@@ -473,7 +405,6 @@ def train_overcooked_marl(
                 joint_action,
                 step_count,
                 sparse_reward,
-                state_before=state_before,
                 info=info,
             )
             trajectory_log.append(step_record)
@@ -585,8 +516,15 @@ def train_overcooked_marl(
                 critic_loss = nn.functional.mse_loss(values, flat_returns)
                 entropy_loss = -entropy_coef * entropy.mean()
 
+
                 total_loss = actor_loss + 0.5 * critic_loss + entropy_loss
 
+                ep_actor_losses.append(actor_loss.item())
+                ep_critic_losses.append(critic_loss.item())
+                ep_critic_losses.append(entropy_loss.item())
+                ep_total_losses.append(total_loss.item())
+                ep_entropies.append(entropy.mean().item())
+                
                 optimizer.zero_grad()
                 total_loss.backward()
                 nn.utils.clip_grad_norm_(model.parameters(), max_norm=0.5)
@@ -595,29 +533,14 @@ def train_overcooked_marl(
                 episode_total_reward += float(batch_rewards.sum().item())
                 time_policy_update += (time.time() - t_update_start)
 
-                # Log step performance
-                write_log(performance_log_path, {
-                    "timestamp": time.time(),
-                    "episode": episode + 1,
-                    "global_step": global_step,
-                    "env_reward": float(sparse_reward),
-                    "actor_loss": float(actor_loss.item()),
-                    "critic_loss": float(critic_loss.item()),
-                    "total_loss": float(total_loss.item()),
-                    "time_metrics": {
-                        "env_step_sec": time_env_step,
-                        "llm_eval_sec": time_llm_eval,
-                        "return_calc_sec": time_return_calc,
-                        "policy_update_sec": time_policy_update
-                    }
-                })
-
                 # Clear rollout buffers
                 obs_buffer.clear()
                 actions_buffer.clear()
                 rewards_buffer.clear()
                 step_indices_buffer.clear()
 
+
+            
             if max_steps_per_episode and step_count >= max_steps_per_episode:
                 print(f"[Step Limit] Episode {episode + 1} reached max step limit ({max_steps_per_episode}).")
                 break
@@ -632,6 +555,26 @@ def train_overcooked_marl(
         print(f"  ├─ Step 3 (Returns & Advantage Calc) : {time_return_calc:.4f}s ({time_return_calc/total_ep_time*100:.1f}%)")
         print(f"  └─ Step 4 (Backprop & Policy Update)  : {time_policy_update:.4f}s ({time_policy_update/total_ep_time*100:.1f}%)")
 
+        write_log(performance_log_path, {
+                        "timestamp": time.time(),
+                        "episode": episode + 1,
+                        "global_step": global_step,
+                        "steps_in_episode": step_count,
+                        "episode_env_reward": float(episode_env_reward),
+                        "episode_shaping_reward": float(ep_shaping_reward),
+                        "episode_total_reward": float(episode_total_reward),
+                        "mean_actor_loss": float(np.mean(ep_actor_losses)) if ep_actor_losses else 0.0,
+                        "mean_critic_loss": float(np.mean(ep_critic_losses)) if ep_critic_losses else 0.0,
+                        "mean_total_loss": float(np.mean(ep_total_losses)) if ep_total_losses else 0.0,
+                        "mean_entropy": float(np.mean(ep_entropies)) if ep_entropies else 0.0,
+                        "time_metrics": {
+                            "total_ep_sec": total_ep_time,
+                            "env_step_sec": time_env_step,
+                            "llm_eval_sec": time_llm_eval,
+                            "return_calc_sec": time_return_calc,
+                            "policy_update_sec": time_policy_update,
+                        }
+                    })
         # 1. Periodically save latest training state for seamless resuming
         if (episode + 1) % SAVE_INTERVAL == 0 or (episode + 1) == total_episodes:
             torch.save({
@@ -657,7 +600,7 @@ def train_overcooked_marl(
 if __name__ == "__main__":
     train_overcooked_marl(
         layout_name="cramped_room",
-        total_episodes=5,
+        total_episodes=200,
         k_steps=100,
         dry_run=False,
         verbose_trajectory=False,

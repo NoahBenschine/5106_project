@@ -51,7 +51,7 @@ Rules:
 - Max 1 sentence reasoning per patch. Output ONLY valid JSON.
 
 JSON Schema:
-{"patches": [{"step": int, "agent": 0|1, "bonus": float, "why": "string"}]}
+{"patches": [{"step": int, "agent_idx": 0|1, "reward_bonus": float, "reasoning": "string"}]}
 
 INPUT:
 """
