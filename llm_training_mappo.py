@@ -1,3 +1,4 @@
+import argparse
 import json
 import os
 import sys
@@ -37,6 +38,15 @@ from overcooked_ai_py.mdp.actions import Action
 
 # Gemini SDK Setup
 from google import genai
+
+# Standard Overcooked layouts (excluding cramped_room which you already ran)
+DEFAULT_BATCH_LAYOUTS = [
+    "asymmetric_advantages",
+    "coordination_ring",
+    "forced_coordination",
+    "counter_circuit_o_1order",
+]
+
 
 # ----------------------------------------------------
 # 1. MAPPO Centralized-Critic Actor-Critic (PyTorch)
@@ -142,7 +152,6 @@ def query_gemini_counterfactuals(
         trajectory_window,
         environment_context,
     )
-    # print(prompt)
     start_time = time.time()
     try:
         options = {
@@ -173,11 +182,10 @@ def query_gemini_counterfactuals(
         else:
             raw_json = response["message"]["content"]
 
-        
         try:
-            feedback = parse_feedback(response.message.content)
+            feedback = parse_feedback(raw_json)
         except ValidationError as error:
-            print(f"[LLM Validation Error] Invalid feedback JSON from Gemini: {error}")
+            print(f"[LLM Validation Error] Invalid feedback JSON from LLM: {error}")
             write_log(model_io_log_path, {
                 "timestamp": time.time(),
                 "episode": episode,
@@ -294,16 +302,29 @@ def train_overcooked_mappo(
     dry_run=True,
     verbose_trajectory=False,
     max_episode_seconds=120.0,
-    log_dir="logs_mappo",
-    checkpoint_dir="checkpoints/mappo/dry",
+    log_dir=None,
+    checkpoint_dir=None,
     horizon=400,
 ):
     torch.set_num_threads(2)
-    
+
+    # Resolve directories dynamically based on layout_name and dry_run
+    ckpt_subdir = "dry" if dry_run else "llm"
+    log_subdir = "baseline" if dry_run else "llm"
+
+    if checkpoint_dir is None:
+        checkpoint_dir = os.path.join("checkpoints", "mappo", layout_name, ckpt_subdir)
+    if log_dir is None:
+        log_dir = os.path.join("logs_mappo", layout_name, log_subdir)
+
     os.makedirs(log_dir, exist_ok=True)
-    if (not dry_run):
-        checkpoint_dir = "checkpoints/mappo/llm"
     os.makedirs(checkpoint_dir, exist_ok=True)
+
+    print(f"\n========================================================")
+    print(f"Starting Run | Layout: {layout_name} | Mode: {log_subdir.upper()} (dry_run={dry_run})")
+    print(f"Checkpoints  | {checkpoint_dir}")
+    print(f"Logs         | {log_dir}")
+    print(f"========================================================\n")
 
     trajectory_log_path = os.path.join(log_dir, "trajectory_log.jsonl")
     model_io_log_path = os.path.join(log_dir, "model_io_log.jsonl")
@@ -427,7 +448,6 @@ def train_overcooked_mappo(
             time_env_step += time.time() - t_env_start
 
             # --- STEP 2: Periodic LLM Reward Patching ---
-            # Runs on interval, episode completion, OR timeout before any buffer clear
             if step_count % llm_patch_interval == 0 or done:
                 t_llm_start = time.time()
                 llm_window_size = 10
@@ -472,12 +492,6 @@ def train_overcooked_mappo(
                 unpatched_step_indices.clear()
                 unpatched_ppo_start_idx = len(ppo_rewards_buf)
                 time_llm_eval += time.time() - t_llm_start
-
-            # --- STEP 3: MAPPO Update ---
-            # Only trigger once all buffered rewards have been patched (or force patch above)
-            
-                # ... existing PPO update code ...
-                
 
             # --- STEP 3: MAPPO Update Once Buffer Reaches `ppo_rollout_steps` ---
             if len(ppo_obs_buf) >= ppo_rollout_steps and len(unpatched_rewards_slice) == 0:
@@ -587,7 +601,7 @@ def train_overcooked_mappo(
                 unpatched_ppo_start_idx = 0
                 time_ppo_update += time.time() - t_ppo_start
                 print(
-                    f"  [MAPPO Update #{ppo_update_count} @ Ep {episode + 1}] "
+                    f"  [{layout_name} | Update #{ppo_update_count} @ Ep {episode + 1}] "
                     f"Actor Loss: {np.mean(ep_actor_losses):.4f} | "
                     f"Critic Loss: {np.mean(ep_critic_losses):.4f} | "
                     f"Entropy: {np.mean(ep_entropies):.4f}"
@@ -597,7 +611,7 @@ def train_overcooked_mappo(
         total_ep_time = time.time() - episode_start_time
         if (episode + 1) % 10 == 0 or episode_env_reward > best_reward:
             print(
-                f"Ep {episode + 1}/{total_episodes} | "
+                f"[{layout_name}] Ep {episode + 1}/{total_episodes} | "
                 f"Env Reward: {episode_env_reward:.1f} | "
                 f"Shaped: {ep_shaping_reward:.1f} | "
                 f"Patched Total: {episode_patched_reward:.1f} | "
@@ -618,7 +632,6 @@ def train_overcooked_mappo(
                 "llm_eval_sec": time_llm_eval,
                 "ppo_update_sec": time_ppo_update,
             },
-            
         })
         with open(trajectory_log_path, "a", encoding="utf-8") as f:
             for entry in ep_trajectory_log:
@@ -633,7 +646,7 @@ def train_overcooked_mappo(
             }, latest_checkpoint_path)
 
         if episode_env_reward > best_reward:
-            print(f"  --> New Best Env Reward: {best_reward:.2f} -> {episode_env_reward:.2f}")
+            print(f"  --> [{layout_name}] New Best Env Reward: {best_reward:.2f} -> {episode_env_reward:.2f}")
             best_reward = episode_env_reward
             torch.save({
                 "episode": episode + 1,
@@ -643,16 +656,97 @@ def train_overcooked_mappo(
             }, best_model_path)
 
 
+def run_batch(layouts, modes=("baseline", "llm"), total_episodes=750, llm_patch_interval=100):
+    """
+    Runs multiple layouts and modes sequentially (ideal for overnight runs).
+    """
+    for layout in layouts:
+        for mode in modes:
+            is_dry = (mode == "baseline")
+            try:
+                train_overcooked_mappo(
+                    layout_name=layout,
+                    total_episodes=total_episodes,
+                    llm_patch_interval=llm_patch_interval,
+                    ppo_rollout_steps=800,
+                    ppo_epochs=4,
+                    minibatch_size=200,
+                    dry_run=is_dry,
+                    horizon=400,
+                )
+            except Exception as e:
+                print(f"\n[ERROR] Failed on layout='{layout}', mode='{mode}': {e}\n")
+
+
 if __name__ == "__main__":
-    train_overcooked_mappo(
-        layout_name="cramped_room",
-        total_episodes=1500,
-        llm_patch_interval=100,
-        ppo_rollout_steps=800,
-        ppo_epochs=4,
-        minibatch_size=200,
-        dry_run=True,   # Set to False once baseline converges!
-        checkpoint_dir="checkpoints/mappo/dry",
-        log_dir="logs_mappo/baseline",
-        horizon=400,
+    parser = argparse.ArgumentParser(description="Train MAPPO with optional LLM reward patching on Overcooked.")
+    parser.add_argument(
+        "--layout",
+        type=str,
+        default="cramped_room",
+        help="Single layout name to run (ignored if --run-all or --layouts is used).",
     )
+    parser.add_argument(
+        "--layouts",
+        nargs="+",
+        default=None,
+        help="List of specific layouts to run sequentially (e.g. --layouts coordination_ring forced_coordination).",
+    )
+    parser.add_argument(
+        "--run-all",
+        action="store_true",
+        help="Run all remaining standard layouts (excludes cramped_room) overnight.",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Use --dry-run (baseline) or --no-dry-run (llm) for single-layout runs.",
+    )
+    parser.add_argument(
+        "--modes",
+        nargs="+",
+        choices=["baseline", "llm"],
+        default=["baseline", "llm"],
+        help="Which modes to run in batch mode (--run-all or --layouts). Default: baseline llm",
+    )
+    parser.add_argument(
+        "--episodes",
+        type=int,
+        default=750,
+        help="Total episodes per run (default: 750).",
+    )
+    parser.add_argument(
+        "--patch-interval",
+        type=int,
+        default=100,
+        help="Steps between LLM reward patch evaluations (default: 100).",
+    )
+
+    args = parser.parse_args()
+
+    if args.run_all:
+        run_batch(
+            layouts=DEFAULT_BATCH_LAYOUTS,
+            modes=args.modes,
+            total_episodes=args.episodes,
+            llm_patch_interval=args.patch_interval,
+        )
+    elif args.layouts:
+        run_batch(
+            layouts=args.layouts,
+            modes=args.modes,
+            total_episodes=args.episodes,
+            llm_patch_interval=args.patch_interval,
+        )
+    else:
+        train_overcooked_mappo(
+            layout_name=args.layout,
+            total_episodes=args.episodes,
+            llm_patch_interval=args.patch_interval,
+            ppo_rollout_steps=800,
+            ppo_epochs=4,
+            minibatch_size=200,
+            dry_run=args.dry_run,
+            horizon=400,
+        )
