@@ -1,0 +1,8 @@
+name: llm_training
+channels:
+  - conda-forge
+  - nodefaults
+  - defaults
+dependencies:
+  - python=3.10
+prefix: /home/noahb/miniconda3/envs/llm_training
