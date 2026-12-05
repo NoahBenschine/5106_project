@@ -14,10 +14,6 @@ class CounterfactualRewardPatch(BaseModel):
     reasoning: str
 
 
-
-
-
-
 class CounterfactualFeedback(BaseModel):
     patches: list[CounterfactualRewardPatch]
 
@@ -37,7 +33,6 @@ def apply_reward_patches(base_rewards, step_indices, patches):
     num_agents = len(rewards[0]) if rewards else 0
     if any(len(row) != num_agents for row in rewards):
         raise ValueError("Reward rows must have equal lengths")
-
 
     step_to_row = {
         step: row for row, step in enumerate(step_indices)
@@ -106,3 +101,46 @@ def parse_feedback(raw_text: str) -> CounterfactualFeedback:
         if raw_text.endswith("]"):
             return CounterfactualFeedback.model_validate_json(raw_text + "\n}")
         raise  # Re-raise so your caller's except ValidationError logs it
+
+
+# ---------------------------------------------------------------------------
+# v2_per_agent output format: one required verdict per agent, agents shown to
+# the LLM as letters A/B (see prompt_builder_compact.build_counterfactual_prompt_v2).
+# The v1 classes above are unchanged so v1 runs stay reproducible.
+# ---------------------------------------------------------------------------
+class AgentVerdict(BaseModel):
+    step: int = Field(ge=1, strict=True)
+    reward_bonus: float = Field(ge=-1.0, le=1.0, allow_inf_nan=False, strict=True)
+    reasoning: str
+
+
+class PerAgentFeedback(BaseModel):
+    agent_A: AgentVerdict
+    agent_B: AgentVerdict
+
+
+AGENT_LABELS = ("agent_A", "agent_B")
+
+
+def per_agent_schema(visible_steps):
+    """JSON schema for Ollama's `format=`: `step` may only be a step the LLM was shown."""
+    schema = PerAgentFeedback.model_json_schema()
+    schema["$defs"]["AgentVerdict"]["properties"]["step"]["enum"] = [int(s) for s in visible_steps]
+    return schema
+
+
+def parse_per_agent_feedback(raw_text: str) -> PerAgentFeedback:
+    return PerAgentFeedback.model_validate_json(raw_text.strip())
+
+
+def verdicts_to_patches(feedback: PerAgentFeedback, label_to_agent):
+    """Map the A/B verdicts back to real agent indices -> input for apply_reward_patches."""
+    return [
+        CounterfactualRewardPatch(
+            step=getattr(feedback, label).step,
+            agent_idx=label_to_agent[label],
+            reward_bonus=getattr(feedback, label).reward_bonus,
+            reasoning=getattr(feedback, label).reasoning,
+        )
+        for label in AGENT_LABELS
+    ]
